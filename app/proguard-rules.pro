@@ -1,1 +1,1 @@
-# Add project specific ProGuard rules here.
+# Default ProGuard rules — no custom minification rules needed.

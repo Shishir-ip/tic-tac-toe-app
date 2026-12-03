@@ -1,101 +1,96 @@
 package com.example.tictactoe;
 
-import android.content.Context;
+import android.media.AudioAttributes;
 import android.media.AudioFormat;
-import android.media.AudioManager;
 import android.media.AudioTrack;
 
 /**
- * Tiny synthesized sound engine: generates short PCM tones on the fly and
- * plays them through AudioTrack, so the game has proper feedback without
- * shipping any audio asset files.
+ * Synthesizes all game sound effects at runtime (no audio asset files needed).
+ * Uses a 16-bit mono PCM AudioTrack and simple sine-wave notes with soft
+ * attack/release envelopes to avoid clicks.
  */
-final class SoundManager {
+public class SoundManager {
 
-    private static final int SR = 44100;
-    private static final int CH = AudioFormat.CHANNEL_OUT_MONO;
-    private static final int ENC = AudioFormat.ENCODING_PCM_16BIT;
+    private static final int SAMPLE_RATE = 44100;
 
-    private SoundManager() {}
-
-    /** Short "tap" blip for every mark placed. */
-    static void click() {
-        play(seq(880, 90, 0.50f));
+    /** Short, friendly blip for placing a mark. */
+    public void playMove() {
+        play(new double[]{700}, 85, 0.55f);
     }
 
-    /** Upward jingle when the player wins. */
-    static void win() {
-        short[] melody = concat(
-                seq(523, 150, 0.55f),
-                seq(659, 150, 0.55f),
-                seq(784, 150, 0.55f),
-                seq(1046, 480, 0.70f));
-        play(melody);
+    /** Ascending victory fanfare (C5–E5–G5–C6). */
+    public void playWin() {
+        play(new double[]{523.25, 659.25, 783.99, 1046.50}, 155, 0.70f);
     }
 
-    /** Downward, "sad" tone when the computer wins. */
-    static void lose() {
-        short[] melody = concat(
-                seq(440, 200, 0.50f),
-                seq(392, 200, 0.50f),
-                seq(330, 560, 0.50f));
-        play(melody);
+    /** Descending low tone when you lose to the computer. */
+    public void playLose() {
+        play(new double[]{392.00, 329.63, 261.63}, 190, 0.70f);
     }
 
-    /** Gentle neutral blip for a draw. */
-    static void tie() {
-        play(concat(seq(523, 180, 0.50f), seq(392, 320, 0.50f)));
+    /** Neutral double-beep for a draw. */
+    public void playDraw() {
+        play(new double[]{440.0, 440.0}, 110, 0.55f);
     }
 
-    // ---------------------------------------------------------------- synth
-
-    /** Generate a sine tone with a soft attack/decay envelope. */
-    private static short[] seq(float freq, int ms, float vol) {
-        int n = (int) (SR * ms / 1000f);
-        short[] out = new short[n];
-        for (int i = 0; i < n; i++) {
-            float t = (float) i / SR;
-            // envelope: quick attack, exponential-ish decay
-            float env = 1f - (float) i / n;
-            env = env * env * (3f - 2f * env); // smoothstep-ish decay
-            float s = (float) Math.sin(2 * Math.PI * freq * t) * env * vol;
-            out[i] = (short) (s * Short.MAX_VALUE);
+    private void play(double[] freqs, int noteMs, float volume) {
+        int gapMs = 40;
+        int totalMs = 0;
+        for (int i = 0; i < freqs.length; i++) {
+            totalMs += noteMs + gapMs;
         }
-        return out;
-    }
-
-    private static short[] concat(short[]... parts) {
-        int total = 0;
-        for (short[] p : parts) total += p.length;
-        short[] out = new short[total];
-        int at = 0;
-        for (short[] p : parts) {
-            System.arraycopy(p, 0, out, at, p.length);
-            at += p.length;
+        int sampleCount = totalMs * SAMPLE_RATE / 1000;
+        short[] buf = new short[sampleCount];
+        int pos = 0;
+        for (double f : freqs) {
+            renderNote(buf, pos, f, noteMs, volume);
+            pos += (noteMs + gapMs) * SAMPLE_RATE / 1000;
         }
-        return out;
+        playBuffer(buf);
     }
 
-    /** Play a static buffer on a background thread (never blocks the UI). */
-    private static void play(final short[] samples) {
+    private void renderNote(short[] buf, int start, double freq, int ms, float volume) {
+        int count = ms * SAMPLE_RATE / 1000;
+        int attack = Math.max(1, count / 40);
+        int release = Math.max(1, count / 10);
+        for (int i = 0; i < count && start + i < buf.length; i++) {
+            double t = (double) i / SAMPLE_RATE;
+            double env = 1.0;
+            if (i < attack) {
+                env = (double) i / attack;
+            } else if (i > count - release) {
+                env = (double) (count - i) / release;
+            }
+            double v = Math.sin(2 * Math.PI * freq * t) * volume * env;
+            buf[start + i] = (short) (v * Short.MAX_VALUE);
+        }
+    }
+
+    private void playBuffer(final short[] data) {
         new Thread(() -> {
             try {
-                int bytes = samples.length * 2;
-                int minBuf = AudioTrack.getMinBufferSize(SR, CH, ENC);
-                int buf = Math.max(bytes, minBuf);
-                AudioTrack track = new AudioTrack(
-                        AudioManager.STREAM_MUSIC, SR, CH, ENC, buf,
-                        AudioTrack.MODE_STATIC);
-                track.write(samples, 0, samples.length);
+                AudioTrack track = new AudioTrack.Builder()
+                        .setAudioAttributes(new AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_GAME)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                                .build())
+                        .setAudioFormat(new AudioFormat.Builder()
+                                .setSampleRate(SAMPLE_RATE)
+                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                .build())
+                        .setTransferMode(AudioTrack.MODE_STATIC)
+                        .setBufferSizeInBytes(data.length * 2)
+                        .build();
+
+                track.write(data, 0, data.length);
                 track.play();
-                // keep the track alive until it finishes playing
-                long durMs = (long) (samples.length / (float) SR * 1000f);
-                Thread.sleep(durMs + 60);
-                track.stop();
+
+                long playMs = (long) (data.length / (double) SAMPLE_RATE * 1000) + 80;
+                Thread.sleep(playMs);
                 track.release();
             } catch (Exception ignored) {
-                // audio failures must never crash the game
             }
-        }, "snd").start();
+        }).start();
     }
 }
